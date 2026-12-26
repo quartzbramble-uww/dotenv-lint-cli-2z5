@@ -1,0 +1,265 @@
+#!/bin/sh
+# dotenv-lint-cli-2z5 — lint .env files for common mistakes.
+set -u
+
+VERSION="1.0.0"
+PROG="dotenv-lint"
+
+usage() {
+  cat <<'EOF'
+Usage: dotenv-lint [OPTIONS] [FILE...]
+
+Lint dotenv files for syntax and hygiene problems.
+
+Options:
+  -q, --quiet        Only print errors (suppress warnings and info)
+  -s, --strict       Treat warnings as errors
+  -f, --format FMT   Output format: text (default) or json
+  -V, --version      Print version and exit
+  -h, --help         Show this help and exit
+  --                 End of options
+
+If no FILE is given, reads from standard input.
+
+Exit codes:
+  0  No problems found
+  1  Errors found (or warnings with --strict)
+  2  Invalid usage / unreadable file
+EOF
+}
+
+die() {
+  printf '%s: %s\n' "$PROG" "$1" >&2
+  exit 2
+}
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+QUIET=0
+STRICT=0
+FORMAT="text"
+FILES=""
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -q|--quiet) QUIET=1 ;;
+    -s|--strict) STRICT=1 ;;
+    -f|--format)
+      [ "$#" -ge 2 ] || die "option $1 requires an argument"
+      FORMAT="$2"
+      shift
+      case "$FORMAT" in text|json) ;; *) die "unknown format: $FORMAT (expected text or json)" ;; esac
+      ;;
+    --format=*)
+      FORMAT="${1#--format=}"
+      case "$FORMAT" in text|json) ;; *) die "unknown format: $FORMAT (expected text or json)" ;; esac
+      ;;
+    -V|--version) printf '%s %s\n' "$PROG" "$VERSION"; exit 0 ;;
+    -h|--help) usage; exit 0 ;;
+    --)
+      shift
+      while [ "$#" -gt 0 ]; do
+        FILES="$FILES
+$1"
+        shift
+      done
+      ;;
+    -*)
+      die "unknown option: $1 (try --help)"
+      ;;
+    *)
+      FILES="$FILES
+$1"
+      ;;
+  esac
+  shift
+done
+
+# ---------------------------------------------------------------------------
+# Core linter: reads one stream from stdin, prints findings for it.
+# ---------------------------------------------------------------------------
+lint_stream() {
+  _label=$1
+  _quiet=$2
+  _format=$3
+  _strict=$4
+
+  awk -v label="$_label" -v quiet="$_quiet" -v format="$_format" -v strict="$_strict" '
+    function esc(s) {
+      gsub(/\\/, "\\\\", s)
+      gsub(/"/, "\\\"", s)
+      gsub(/\t/, " ", s)
+      gsub(/\r/, " ", s)
+      return s
+    }
+    function emit(line, sev, code, msg) {
+      if (quiet && sev == "warning") return
+      count++
+      if (sev == "error") errors++; else warnings++
+      if (format == "json") {
+        printf "{\"file\":\"%s\",\"line\":%d,\"severity\":\"%s\",\"code\":\"%s\",\"message\":\"%s\"}\n", \
+          esc(label), line, sev, code, esc(msg)
+      } else {
+        printf "%s:%d: %s: %s (%s)\n", label, line, sev, code, msg
+      }
+    }
+    function trim(s) {
+      sub(/^[[:space:]]+/, "", s)
+      sub(/[[:space:]]+$/, "", s)
+      return s
+    }
+    {
+      raw = $0
+      sub(/\r$/, "", raw)
+      line = NR
+
+      if (raw ~ /^[[:space:]]*$/) next
+      if (raw ~ /^[[:space:]]*#/) next
+
+      if (raw ~ /^[[:space:]]+/) {
+        emit(line, "warning", "LEADING_SPACE", "leading whitespace before assignment")
+      }
+
+      rest = raw
+      sub(/^[[:space:]]+/, "", rest)
+
+      if (index(rest, "=") == 0) {
+        emit(line, "error", "MISSING_EQUALS", "line is neither a comment nor a KEY=VALUE assignment")
+        next
+      }
+
+      eq = index(rest, "=")
+      key = substr(rest, 1, eq - 1)
+      val = substr(rest, eq + 1)
+
+      sub(/[[:space:]]+$/, "", key)
+
+      if (key ~ /[[:space:]]/) {
+        emit(line, "error", "SPACE_IN_KEY", "key contains whitespace")
+      }
+      if (key ~ /^(export[[:space:]]+)/) {
+        emit(line, "warning", "EXPORT_PREFIX", "export prefix is unnecessary in dotenv files")
+        sub(/^export[[:space:]]+/, "", key)
+      }
+      if (key == "") {
+        emit(line, "error", "EMPTY_KEY", "empty key name")
+      } else if (key !~ /^[A-Za-z_][A-Za-z0-9_]*$/) {
+        emit(line, "error", "INVALID_KEY", "key should match [A-Za-z_][A-Za-z0-9_]*")
+      }
+
+      if (key != "" && (key in seen)) {
+        emit(line, "warning", "DUPLICATE_KEY", "duplicate key (first seen on line " seen[key] ")")
+      } else if (key != "") {
+        seen[key] = line
+      }
+
+      vtrim = trim(val)
+      if (vtrim == "") {
+        emit(line, "warning", "EMPTY_VALUE", "empty value")
+        next
+      }
+
+      first = substr(vtrim, 1, 1)
+      last = substr(vtrim, length(vtrim), 1)
+      both_double = (first == "\"" && last == "\"")
+      both_single = (first == "\x27" && last == "\x27")
+
+      if (both_double || both_single) {
+        q = first
+        inner = substr(vtrim, 2, length(vtrim) - 2)
+        if (q == "\"" && inner ~ /[^\\]"/) {
+          emit(line, "error", "UNESCAPED_QUOTE", "unescaped double quote inside quoted value")
+        }
+        if (q == "\x27" && index(inner, "\x27") > 0) {
+          emit(line, "error", "UNESCAPED_QUOTE", "unescaped single quote inside quoted value")
+        }
+      } else if (first == "\"" || first == "\x27") {
+        emit(line, "error", "UNCLOSED_QUOTE", "unclosed quote")
+      } else {
+        if (last == "\"" || last == "\x27") {
+          emit(line, "error", "STRAY_QUOTE", "stray quote at end of unquoted value")
+        }
+        if (vtrim ~ /[[:space:]]/) {
+          emit(line, "warning", "UNQUOTED_SPACES", "value contains spaces without quotes")
+        }
+        if (vtrim ~ /[[:space:]]#/) {
+          emit(line, "warning", "INLINE_COMMENT", "inline comment is not stripped by most dotenv parsers")
+        }
+      }
+
+      low = tolower(key)
+      if (low ~ /(secret|password|token|api_key|apikey)/ && length(vtrim) < 8) {
+        emit(line, "warning", "SHORT_SECRET", "suspiciously short secret value")
+      }
+    }
+    END {
+      if (format != "json" && !quiet && count == 0) {
+        printf "%s: ok\n", label
+      }
+      exit ((errors > 0 || (strict && warnings > 0)) ? 1 : 0)
+    }
+  '
+}
+
+# ---------------------------------------------------------------------------
+# Driver
+# ---------------------------------------------------------------------------
+overall=0
+
+run_file() {
+  _label=$1
+  _tmp=$2
+  lint_stream "$_label" "$QUIET" "$FORMAT" "$STRICT" > "$_tmp"
+  _rc=$?
+  if [ "$_rc" -ne 0 ] && [ "$_rc" -ne 1 ]; then
+    die "internal error while linting $_label"
+  fi
+  if [ "$_rc" -eq 1 ]; then
+    overall=1
+  fi
+}
+
+if [ "$FORMAT" = "json" ]; then
+  out=$(mktemp) || die "cannot create temporary file"
+  if [ -z "$FILES" ]; then
+    run_file "<stdin>" "$out"
+  else
+    OLD_IFS=$IFS
+    IFS='
+'
+    for path in $FILES; do
+      IFS=$OLD_IFS
+      [ -f "$path" ] || die "cannot read file: $path"
+      part=$(mktemp) || die "cannot create temporary file"
+      run_file "$path" "$part"
+      cat "$part" >> "$out"
+      rm -f "$part"
+    done
+    IFS=$OLD_IFS
+  fi
+  printf '['
+  if [ -s "$out" ]; then
+    sed 's/$/,/' "$out" | sed '$ s/,$//'
+  fi
+  printf ']\n'
+  rm -f "$out"
+  exit "$overall"
+fi
+
+if [ -z "$FILES" ]; then
+  lint_stream "<stdin>" "$QUIET" "$FORMAT" "$STRICT"
+  exit $?
+fi
+
+OLD_IFS=$IFS
+IFS='
+'
+for path in $FILES; do
+  IFS=$OLD_IFS
+  [ -f "$path" ] || die "cannot read file: $path"
+  lint_stream "$path" "$QUIET" "$FORMAT" "$STRICT" || overall=1
+done
+IFS=$OLD_IFS
+
+exit "$overall"
